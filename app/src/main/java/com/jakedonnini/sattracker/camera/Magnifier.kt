@@ -1,7 +1,6 @@
 package com.jakedonnini.sattracker.camera
 
 import android.graphics.Bitmap
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import kotlin.math.roundToInt
 
@@ -23,7 +22,7 @@ class MagnifiedFrame(val bitmap: Bitmap, val request: MagnifyRequest, val timest
  * pixels square) from YUV to an upright ARGB bitmap. Everything else in the frame is skipped,
  * so the cost is tiny compared with converting whole frames.
  */
-class Magnifier : ImageAnalysis.Analyzer {
+class Magnifier {
 
     @Volatile var request: MagnifyRequest? = null
     @Volatile var latest: MagnifiedFrame? = null
@@ -33,8 +32,9 @@ class Magnifier : ImageAnalysis.Analyzer {
     @Volatile var streamSize: Pair<Int, Int>? = null
         private set
 
-    override fun analyze(image: ImageProxy) {
-        image.use {
+    /** Called for every analysis frame; the caller closes [image]. */
+    fun process(image: ImageProxy) {
+        image.let {
             if (streamSize?.let { s -> s.first == it.width && s.second == it.height } != true) {
                 streamSize = it.width to it.height
             }

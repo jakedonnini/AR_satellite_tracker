@@ -9,7 +9,9 @@ import android.os.SystemClock
 import android.util.Log
 import com.jakedonnini.sattracker.geometry.AzEl
 import com.jakedonnini.sattracker.geometry.SkyMath
+import com.jakedonnini.sattracker.skymap.GyroSample
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.math.min
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -47,6 +49,8 @@ data class Attitude(
     val mode: AttitudeTracker.Mode,
     val jitterDeg: Double?,
     val heading: HeadingStatus,
+    /** Device→gyro-frame rotation (arbitrary north), for drawing sky-map coverage; null in RAW mode. */
+    val gameRotation: FloatArray? = null,
 )
 
 /**
@@ -87,8 +91,15 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
 
     private val fusion = HeadingFusion()
     private val fieldFilter = FieldQualityFilter()
-    private val jitter = JitterMeter()
+    // ~2 s of samples at the game sensor's fastest rate (~200 Hz).
+    private val jitter = JitterMeter(windowSize = 400)
     private var latestGame: FloatArray? = null
+    /** Latest gyro attitude and turn rate, for the sky mapper on the camera thread. */
+    @Volatile var gyro: GyroSample? = null
+        private set
+    private var turnRate = 0.0
+    /** Recent gyro attitude, to look up the attitude at a camera frame's capture time. */
+    private val history = RotationHistory()
     private var latestHeadingAccuracyDeg: Double? = null
 
     @Volatile private var declinationDeg = 0.0
@@ -121,7 +132,9 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
         if (started) fusion.onFrameRestart()
         started = true
         sensorManager.registerListener(this, absolute, SensorManager.SENSOR_DELAY_GAME)
-        gameSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        // Fastest rate: the attitude history needs dense samples to match camera frames, and the
+        // overlay's latest attitude is then at most ~5 ms old instead of ~20 ms.
+        gameSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
         magnetometer?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
     }
 
@@ -141,17 +154,48 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
     }
 
     /**
-     * Sky alignment: the user centred [targetName] in the reticle and the camera is pointing
-     * [azimuthErrorDeg] away from where that object really is. Called on the main thread; the
-     * sensor thread is the main looper too, so no extra locking is needed.
+     * Sky-map heading (design doc §6.2b): the gyro frame's true north is known, true azimuth =
+     * gyro azimuth + [yawDeg]. Fixes the heading to it and stops listening to the compass.
+     * Called on the main thread (the sensor callbacks run there too, so no extra locking).
      */
-    fun align(targetName: String, azimuthErrorDeg: Double) {
-        fusion.align(azimuthErrorDeg)
-        alignedTo = targetName
-        alignedAtMillis = System.currentTimeMillis()
+    fun useSkyMap(yawDeg: Double, label: String = SKY_MAP_LABEL) {
+        val offset = fusion.offsetDeg ?: return
+        // Shown true azimuth of a gyro vector = gyro az − offset + declination; it should be
+        // gyro az + yaw, so the heading is off by yaw + offset − declination.
+        fusion.align(yawDeg + offset - declinationDeg)
+        if (alignedTo == null) alignedAtMillis = System.currentTimeMillis()
+        alignedTo = label
     }
 
-    fun clearAlignment() {
+    /**
+     * Gyro attitude at [timestampNanos] (SystemClock.elapsedRealtimeNanos base, as camera frames
+     * and sensor events use), with the current turn rate; null if that's too long ago.
+     */
+    fun gyroAt(timestampNanos: Long): GyroSample? {
+        val r = FloatArray(9)
+        if (!history.matrixAt(timestampNanos, r)) return null
+        return GyroSample(r, timestampNanos, turnRate)
+    }
+
+    /**
+     * The attitude at [timestampNanos], for drawing the overlay in step with the camera preview
+     * (which shows the world as it was a few tens of milliseconds ago). Main thread only.
+     */
+    fun attitudeAt(timestampNanos: Long): Attitude? {
+        val latest = _attitude.value ?: return null
+        if (mode != Mode.FUSED) return latest
+        val rGame = FloatArray(9)
+        if (!history.matrixAt(timestampNanos, rGame)) return latest
+        val fused = fusion.fuse(rGame) ?: return latest
+        return latest.copy(
+            rotationMatrix = fused,
+            boresight = SkyMath.toAzEl(SkyMath.cameraBoresight(fused), latest.declinationDeg),
+            gameRotation = rGame,
+        )
+    }
+
+    /** Back to the compass (when its field is clean) for heading. */
+    fun useCompass() {
         fusion.clearAlignment(SystemClock.elapsedRealtimeNanos())
         alignedTo = null
         alignedAtMillis = null
@@ -179,6 +223,14 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 val rGame = rotationFrom(event)
                 latestGame = rGame
+                val v = event.values
+                val x = v[0].toDouble(); val y = v[1].toDouble(); val z = v[2].toDouble()
+                history.add(event.timestamp, if (v.size > 3) v[3].toDouble() else RotationHistory.wFrom(x, y, z), x, y, z)
+                gyro?.let { prev ->
+                    val dt = (event.timestamp - prev.timestampNanos) / 1e9
+                    if (dt > 0) turnRate += (SkyMath.angleBetweenDeg(prev.rotation, rGame) / dt - turnRate) * min(1.0, dt / RATE_SMOOTH_S)
+                }
+                gyro = GyroSample(rGame, event.timestamp, turnRate)
                 if (mode == Mode.FUSED) fusion.fuse(rGame)?.let { publish(it) }
             }
         }
@@ -206,6 +258,7 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
             mode = mode,
             jitterDeg = jitter.add(boresightEnu.unit()),
             heading = headingStatus(),
+            gameRotation = latestGame,
         )
     }
 
@@ -234,5 +287,8 @@ class AttitudeTracker(private val sensorManager: SensorManager) : SensorEventLis
 
     private companion object {
         const val TAG = "AttitudeTracker"
+        const val SKY_MAP_LABEL = "sky map"
+        /** Turn-rate smoothing time constant. */
+        const val RATE_SMOOTH_S = 0.1
     }
 }

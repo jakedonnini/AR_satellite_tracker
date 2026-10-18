@@ -14,7 +14,6 @@ import com.jakedonnini.sattracker.air.AirTraffic
 import com.jakedonnini.sattracker.air.FlightInfoRepository
 import com.jakedonnini.sattracker.air.SkyAircraft
 import com.jakedonnini.sattracker.data.remote.OpenSkyClient
-import com.jakedonnini.sattracker.orbit.AlignTarget
 import com.jakedonnini.sattracker.orbit.Observer
 import com.jakedonnini.sattracker.orbit.OrekitInitializer
 import com.jakedonnini.sattracker.orbit.Satellite
@@ -22,6 +21,10 @@ import com.jakedonnini.sattracker.orbit.SatelliteDetails
 import com.jakedonnini.sattracker.orbit.SkyModel
 import com.jakedonnini.sattracker.orbit.SkySnapshot
 import com.jakedonnini.sattracker.orbit.SkyTargets
+import com.jakedonnini.sattracker.orbit.TargetKind
+import com.jakedonnini.sattracker.skymap.CatalogPoint
+import com.jakedonnini.sattracker.skymap.SkyMapPhase
+import com.jakedonnini.sattracker.skymap.SkyMapper
 import com.jakedonnini.sattracker.orbit.TrackPoint
 import com.jakedonnini.sattracker.sensors.AttitudeTracker
 import com.jakedonnini.sattracker.sensors.LocationTracker
@@ -387,11 +390,60 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     /** Built on first use, after Orekit's data is loaded (it reads the planetary ephemeris). */
     private val skyTargets by lazy { SkyTargets() }
 
-    /** Where [name] (e.g. "Sun", "Moon") is right now, or null until GPS and orbit data are ready. */
-    suspend fun skyBody(name: String): AlignTarget? {
+    // ---- Sky-map heading (design doc §6.2b) ----
+
+    /** The camera's long-side field of view, set by the activity once the camera reports it. */
+    @Volatile var cameraFovDeg: Double? = null
+
+    val skyMapper: SkyMapper = SkyMapper(
+        gyroAt = attitudeTracker::gyroAt,
+        gyro = { attitudeTracker.gyro },
+        catalogAt = ::skyCatalog,
+        fovDeg = { cameraFovDeg },
+        // Tracking corrections arrive on the camera thread; heading changes happen on the main thread.
+        onYaw = { yaw -> viewModelScope.launch { if (skyMapper.phase == SkyMapPhase.ACTIVE) attitudeTracker.useSkyMap(yaw) } },
+    )
+
+    /** Starts (or restarts) a sky scan; the heading stays as it is until the scan is finished. */
+    fun startSkyScan() = skyMapper.startScan()
+
+    /** Ends a ready scan and switches the heading to the sky map. False if it isn't ready. */
+    fun finishSkyScan(): Boolean {
+        if (!skyMapper.state.value.ready) return false
+        val yaw = skyMapper.activate() ?: return false
+        attitudeTracker.useSkyMap(yaw)
+        return true
+    }
+
+    /** Abandons a scan. An earlier sky-map heading stays, but without live refinement. */
+    fun cancelSkyScan() = skyMapper.stop()
+
+    fun useCompass() {
+        skyMapper.stop()
+        attitudeTracker.useCompass()
+    }
+
+    /**
+     * What the sky mapper may match at [timeMillis] (camera thread): by day only the Sun and Moon
+     * can be seen; in twilight and at night also planets and the brightest stars.
+     */
+    private fun skyCatalog(timeMillis: Long): SkyMapper.SkyCatalog? {
         val observer = observer() ?: return null
         if (_skyModel.value == null) return null
-        return withContext(Dispatchers.Default) { skyTargets.position(name, observer, System.currentTimeMillis()) }
+        val sunEl = skyTargets.position("Sun", observer, timeMillis)?.elevationDeg ?: return null
+        val daytime = sunEl > SKY_MAP_DAYLIGHT_SUN_EL_DEG
+        val points = skyTargets.visible(observer, timeMillis, minElevationDeg = 3.0, maxElevationDeg = 90.0)
+            .filter { !daytime || it.kind == TargetKind.SUN || it.kind == TargetKind.MOON }
+            .map {
+                val disc = it.kind == TargetKind.SUN || it.kind == TargetKind.MOON
+                val weight = when (it.kind) {
+                    TargetKind.SUN, TargetKind.MOON -> 5.0
+                    TargetKind.PLANET -> 2.0
+                    TargetKind.STAR -> 1.0
+                }
+                CatalogPoint(it.name, it.azimuthDeg, it.elevationDeg, disc, weight)
+            }
+        return SkyMapper.SkyCatalog(points, daytime)
     }
 
     private fun observer(): Observer? =
@@ -429,6 +481,7 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        skyMapper.stop()
         attitudeTracker.stop()
         locationTracker.stop()
     }
@@ -436,6 +489,8 @@ class SkyViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "SkyViewModel"
         const val SNAPSHOT_INTERVAL_MS = 2000L
+        /** Above this Sun elevation the sky is too bright for stars: only the Sun and Moon count. */
+        const val SKY_MAP_DAYLIGHT_SUN_EL_DEG = -4.0
         /** Aircraft are fetched within this ground distance; an airliner at 11 km is ~12° up at the edge. */
         const val AIR_RADIUS_KM = 50.0
         /** OpenSky's anonymous time resolution; faster polling only burns the daily credits. */

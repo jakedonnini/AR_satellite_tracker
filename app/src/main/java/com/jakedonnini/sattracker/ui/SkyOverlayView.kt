@@ -24,6 +24,8 @@ import com.jakedonnini.sattracker.ar.Projector
 import com.jakedonnini.sattracker.camera.CameraFov
 import com.jakedonnini.sattracker.camera.MagnifyRequest
 import com.jakedonnini.sattracker.camera.Magnifier
+import com.jakedonnini.sattracker.skymap.LandmarkMark
+import com.jakedonnini.sattracker.skymap.SkyCoverage
 import com.jakedonnini.sattracker.geometry.AzEl
 import com.jakedonnini.sattracker.geometry.Enu
 import com.jakedonnini.sattracker.geometry.SkyMath
@@ -69,14 +71,17 @@ class SkyOverlayView @JvmOverloads constructor(
     private var focusedAircraftId: String? = null
 
     /**
-     * The Moon's true direction (null when below the horizon). Its marker is drawn where the
-     * current heading puts it, so the gap to the real Moon in the camera shows the heading error.
+     * Sky scan in progress (design doc §6.2b): the sky not yet scanned is drawn as fog that clears
+     * as the camera sweeps over it. Satellites and aircraft are hidden meanwhile.
      */
-    var moonMarker: Enu? = null
-    /** Same for the Sun, the daytime heading check. */
-    var sunMarker: Enu? = null
-    /** While aligning, the Moon marker is emphasized and an edge arrow points to it when off screen. */
-    var aligning = false
+    var scanCoverage: SkyCoverage? = null
+    /** Landmarks found so far in the scan, gyro frame. */
+    var scanMarks: List<LandmarkMark> = emptyList()
+
+    /** A sky-map reference point: true direction and name. */
+    class Reference(val e: Double, val n: Double, val u: Double, val name: String)
+    /** Sky-map heading in use: the identified points it relies on, marked unobtrusively. */
+    var references: List<Reference> = emptyList()
 
     private val focusSelector = FocusSelector()
     private var focusedSince = 0L
@@ -142,7 +147,13 @@ class SkyOverlayView @JvmOverloads constructor(
     private val focusDotPaint = fill(FOCUS_COLOR)
     private val focusRingPaint = stroke(FOCUS_COLOR, 2f)
     private val reticlePaint = stroke(Color.argb(160, 255, 255, 255), 1.5f)
-    private val alignPaint = stroke(ALIGN_COLOR, 2f)
+    private val fogPaint = fill(FOG_COLOR)
+    private val fogEdgePaint = stroke(Color.argb(40, 255, 255, 255), 1f)
+    private val scanMarkPaint = stroke(Color.argb(200, 255, 255, 255), 1.5f)
+    private val scanMatchPaint = stroke(MATCH_COLOR, 2f)
+    private val scanLabelPaint = text(MATCH_COLOR, 12f).apply { setShadowLayer(3 * dp, 0f, 0f, Color.BLACK) }
+    private val referencePaint = stroke(Color.argb(120, 255, 255, 255), 1.5f)
+    private val referenceLabelPaint = text(Color.argb(120, 255, 255, 255), 10f)
     private val horizonPaint = stroke(Color.argb(140, 120, 220, 140), 1.5f)
     private val cardinalPaint = text(Color.argb(200, 120, 220, 140), 16f)
     private val labelPaint = text(Color.WHITE, 15f).apply { setShadowLayer(4 * dp, 0f, 0f, Color.BLACK) }
@@ -214,6 +225,15 @@ class SkyOverlayView @JvmOverloads constructor(
         val layer = if (locked.isNotEmpty()) canvas.saveLayer(0f, 0f, w, h, null) else -1
 
         drawHorizon(canvas, projector)
+
+        val scan = scanCoverage
+        val gameRotation = frame.attitude.gameRotation
+        if (scan != null && gameRotation != null) {
+            drawScan(canvas, scan, Projector(gameRotation, 0.0, w, h, projector.focalPx), gameRotation, now)
+            if (layer >= 0) canvas.restoreToCount(layer)
+            return
+        }
+        if (references.isNotEmpty()) drawReferences(canvas, projector)
 
         // Dots, plus focus candidates near the boresight and positions of locked satellites.
         val snapshot = frame.snapshot
@@ -336,8 +356,6 @@ class SkyOverlayView @JvmOverloads constructor(
         // Reticle: the circle a satellite must enter to take focus.
         canvas.drawCircle(w / 2, h / 2, projector.radiusPx(focusSelector.enterDeg), reticlePaint)
 
-        moonMarker?.let { drawBodyMarker(canvas, projector, it, MOON_LABEL) }
-        sunMarker?.let { drawBodyMarker(canvas, projector, it, SUN_LABEL) }
 
         // Hole: a locked satellite in the reticle gets a clear window onto the camera feed.
         val holeTracked = focusLocked
@@ -472,26 +490,77 @@ class SkyOverlayView @JvmOverloads constructor(
         }
     }
 
-    /** Open diamond (distinct from satellite dots) on the Sun or Moon; an edge arrow only while aligning. */
-    private fun drawBodyMarker(canvas: Canvas, projector: Projector, dir: Enu, label: String) {
-        if (!projector.project(dir.e, dir.n, dir.u, pt) ||
-            pt[0] < 0f || pt[0] > width || pt[1] < 0f || pt[1] > height
-        ) {
-            if (aligning) drawEdgeArrow(canvas, projector, dir, ALIGN_COLOR, label, belowHorizon = false)
-            return
+    /**
+     * Scan view: fog over every cell not yet scanned (fading out over [FOG_FADE_MS] once
+     * covered), the landmarks found so far, and, when no fog is on screen, an arrow to the
+     * nearest unscanned sky. Everything is in the gyro frame, so it's unaffected by the compass.
+     */
+    private fun drawScan(canvas: Canvas, c: SkyCoverage, gyro: Projector, rGame: FloatArray, now: Long) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        var fogOnScreen = false
+        for (i in 0 until c.count) {
+            val at = c.coveredAt[i]
+            val fade = if (at == 0L) 1f else 1f - (now - at) / FOG_FADE_MS
+            if (fade <= 0f) continue
+            path.reset()
+            var ok = true
+            var inView = false
+            for (k in c.vertexStart[i] until c.vertexStart[i + 1]) {
+                if (!gyro.project(c.ve[k], c.vn[k], c.vu[k], pt)) { ok = false; break }
+                if (k == c.vertexStart[i]) path.moveTo(pt[0], pt[1]) else path.lineTo(pt[0], pt[1])
+                if (pt[0] in 0f..w && pt[1] in 0f..h) inView = true
+            }
+            if (!ok) continue
+            path.close()
+            fogPaint.alpha = (Color.alpha(FOG_COLOR) * fade).toInt()
+            canvas.drawPath(path, fogPaint)
+            if (at == 0L) {
+                canvas.drawPath(path, fogEdgePaint)
+                if (inView) fogOnScreen = true
+            }
         }
-        val x = pt[0]
-        val y = pt[1]
-        alignPaint.alpha = if (aligning) 255 else PASSIVE_MOON_ALPHA
-        val r = 12 * dp
-        path.reset()
-        path.moveTo(x, y - r)
-        path.lineTo(x + r, y)
-        path.lineTo(x, y + r)
-        path.lineTo(x - r, y)
-        path.close()
-        canvas.drawPath(path, alignPaint)
-        if (aligning) drawLabel(canvas, x, y, r, label)
+
+        for (m in scanMarks) {
+            if (!gyro.project(m.e, m.n, m.u, pt)) continue
+            if (m.name != null) {
+                canvas.drawCircle(pt[0], pt[1], 9 * dp, scanMatchPaint)
+                canvas.drawText(m.name, pt[0] + 13 * dp, pt[1] + 4 * dp, scanLabelPaint)
+            } else {
+                canvas.drawCircle(pt[0], pt[1], 6 * dp, scanMarkPaint)
+            }
+        }
+
+        if (!fogOnScreen && c.coveredCount < c.count) {
+            // Point to the unscanned cell nearest to where the camera looks.
+            val be = -rGame[2].toDouble(); val bn = -rGame[5].toDouble(); val bu = -rGame[8].toDouble()
+            var best = -1
+            var bestDot = -2.0
+            for (i in 0 until c.count) {
+                if (c.coveredAt[i] != 0L) continue
+                val d = c.ce[i] * be + c.cn[i] * bn + c.cu[i] * bu
+                if (d > bestDot) { bestDot = d; best = i }
+            }
+            if (best >= 0) {
+                drawEdgeArrow(canvas, gyro, Enu(c.ce[best], c.cn[best], c.cu[best]), SkyDomeView.ACCENT, "Unscanned sky", belowHorizon = false)
+            }
+        }
+    }
+
+    /** Sky-map reference points: small corner brackets and a faint name, nothing more. */
+    private fun drawReferences(canvas: Canvas, projector: Projector) {
+        val s = 9 * dp
+        val l = 4 * dp
+        for (r in references) {
+            if (!projector.project(r.e, r.n, r.u, pt)) continue
+            val x = pt[0]; val y = pt[1]
+            if (x < 0 || y < 0 || x > width || y > height) continue
+            canvas.drawLine(x - s, y - s, x - s + l, y - s, referencePaint); canvas.drawLine(x - s, y - s, x - s, y - s + l, referencePaint)
+            canvas.drawLine(x + s, y - s, x + s - l, y - s, referencePaint); canvas.drawLine(x + s, y - s, x + s, y - s + l, referencePaint)
+            canvas.drawLine(x - s, y + s, x - s + l, y + s, referencePaint); canvas.drawLine(x - s, y + s, x - s, y + s - l, referencePaint)
+            canvas.drawLine(x + s, y + s, x + s - l, y + s, referencePaint); canvas.drawLine(x + s, y + s, x + s, y + s - l, referencePaint)
+            canvas.drawText(r.name, x + s + 4 * dp, y + 3 * dp, referenceLabelPaint)
+        }
     }
 
     private fun drawMarker(canvas: Canvas, x: Float, y: Float, color: Int, radius: Float, ringGap: Float) {
@@ -620,11 +689,10 @@ class SkyOverlayView @JvmOverloads constructor(
         val AIRCRAFT_COLOR = Color.rgb(255, 82, 82)
         private const val MAX_AIRCRAFT_EXTRAPOLATION_S = 60.0
 
-        /** Sun / Moon (heading alignment) markers. */
-        val ALIGN_COLOR = Color.rgb(90, 200, 250)
-        private const val MOON_LABEL = "Moon"
-        private const val SUN_LABEL = "Sun"
-        private const val PASSIVE_MOON_ALPHA = 140
+        /** Sky scan: unscanned-sky fog, and identified reference points. */
+        private val FOG_COLOR = Color.argb(150, 18, 26, 38)
+        private val MATCH_COLOR = Color.rgb(255, 214, 102)
+        private const val FOG_FADE_MS = 400f
         /** Same green as the globe's golden-zone (likely visible) satellites. */
         val VISIBLE_COLOR = Color.rgb(52, 199, 89)
         /** Globe: likely visible and inside the camera view (green + yellow). */
