@@ -41,11 +41,11 @@ It has two views. The [globe](#the-globe) shows the whole picture from space, an
 <table>
   <tr>
     <td width="50%"><img src="docs/images/globe-overhead.jpg" alt="Globe seen from above the user, with the green twilight band and yellow camera view" width="100%"></td>
-    <td width="50%"><img src="docs/images/globe-horizon.jpg" alt="Globe zoomed out, showing the ring that marks the edge of the user's visible sky" width="100%"></td>
+    <td width="50%"><img src="docs/images/globe-zoomed-out.jpg" alt="Whole Earth in daylight, with three satellite orbits and the ring marking the edge of the visible sky" width="100%"></td>
   </tr>
   <tr>
     <td align="center">Centred on me, with two satellites locked</td>
-    <td align="center">Zoomed out, showing how little of the planet's sky one person can see</td>
+    <td align="center">Zoomed out in daylight, with three orbits and the ring that marks how far my sky reaches</td>
   </tr>
 </table>
 
