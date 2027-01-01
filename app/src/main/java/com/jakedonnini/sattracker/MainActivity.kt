@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.hardware.SensorManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
@@ -34,9 +35,7 @@ import com.jakedonnini.sattracker.ar.Projector
 import com.jakedonnini.sattracker.camera.CameraController
 import com.jakedonnini.sattracker.geometry.AzEl
 import com.jakedonnini.sattracker.geometry.SkyMath
-import com.jakedonnini.sattracker.orbit.AlignTarget
 import com.jakedonnini.sattracker.orbit.NakedEye
-import com.jakedonnini.sattracker.orbit.TargetKind
 import com.jakedonnini.sattracker.orbit.Visibility
 import com.jakedonnini.sattracker.sensors.AttitudeTracker
 import com.jakedonnini.sattracker.sensors.FieldQuality
@@ -46,10 +45,15 @@ import com.jakedonnini.sattracker.ui.AnalysisPanel
 import com.jakedonnini.sattracker.ui.GlobeController
 import com.jakedonnini.sattracker.ui.LoadingState
 import com.jakedonnini.sattracker.ui.Screen
+import com.jakedonnini.sattracker.skymap.SkyMapPhase
+import com.jakedonnini.sattracker.skymap.SkyMapState
+import com.jakedonnini.sattracker.skymap.SkyMapper
+import com.jakedonnini.sattracker.ui.SkyDomeView
 import com.jakedonnini.sattracker.ui.SkyOverlayView
 import com.jakedonnini.sattracker.ui.SkyViewModel
 import com.jakedonnini.sattracker.ui.TrackedSatellite
 import com.jakedonnini.sattracker.ui.VerticalSlider
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -64,18 +68,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var infoCard: TextView
     private lateinit var clearButton: Button
     private lateinit var analyzeButton: Button
-    private lateinit var alignButton: Button
-    private lateinit var alignBanner: View
-    private lateinit var alignText: TextView
-    private lateinit var alignBodyButton: Button
-    private lateinit var alignCompassButton: Button
-    /** True while the alignment panel is open. */
-    private var aligning = false
-    /** The Sun's and Moon's latest positions, refreshed by the HUD loop. */
-    private var sun: AlignTarget? = null
-    private var moon: AlignTarget? = null
-    /** The body the alignment panel is guiding to (nearest the camera). */
-    private var alignTarget: AlignTarget? = null
+    private lateinit var headingButton: Button
+    private lateinit var headingPanel: View
+    private lateinit var headingText: TextView
+    private lateinit var headingCompass: Button
+    private lateinit var headingScan: Button
+    private lateinit var scanPanel: View
+    private lateinit var scanText: TextView
+    private lateinit var scanDone: Button
+    private lateinit var skyDome: SkyDomeView
+    private var headingPanelOpen = false
+    /** True while a sky scan is on screen. */
+    private var scanning = false
+    private var scanLoop: Job? = null
     private lateinit var zoomSlider: VerticalSlider
     private lateinit var analysisPanel: AnalysisPanel
     private lateinit var cameraController: CameraController
@@ -160,7 +165,12 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, closeAnalysis)
 
         overlay.frameSource = {
-            viewModel.attitudeTracker.attitude.value?.let { attitude ->
+            // The attitude when the preview frame now on screen was captured, so the overlay
+            // moves with the camera image rather than ahead of it.
+            val latency = cameraController.frameLatencyNanos
+            val tracker = viewModel.attitudeTracker
+            val synced = if (latency != null) tracker.attitudeAt(SystemClock.elapsedRealtimeNanos() - latency) else tracker.attitude.value
+            synced?.let { attitude ->
                 SkyOverlayView.Frame(
                     attitude = attitude,
                     snapshot = viewModel.snapshot.value,
@@ -185,14 +195,24 @@ class MainActivity : AppCompatActivity() {
         }
         overlay.onSatelliteTapped = viewModel::toggleLock
         clearButton.setOnClickListener { viewModel.clearLocks() }
-        alignButton = findViewById(R.id.alignButton)
-        alignBanner = findViewById(R.id.alignBanner)
-        alignText = findViewById(R.id.alignText)
-        alignBodyButton = findViewById(R.id.alignBody)
-        alignCompassButton = findViewById(R.id.alignCompass)
-        alignButton.setOnClickListener { toggleAlignPanel() }
-        alignBodyButton.setOnClickListener { alignOnBody() }
-        alignCompassButton.setOnClickListener { useMagnetometer() }
+        headingButton = findViewById(R.id.headingButton)
+        headingPanel = findViewById(R.id.headingPanel)
+        headingText = findViewById(R.id.headingText)
+        headingCompass = findViewById(R.id.headingCompass)
+        headingScan = findViewById(R.id.headingScan)
+        scanPanel = findViewById(R.id.scanPanel)
+        scanText = findViewById(R.id.scanText)
+        scanDone = findViewById(R.id.scanDone)
+        skyDome = findViewById(R.id.skyDome)
+        headingButton.setOnClickListener { if (!scanning) setHeadingPanelOpen(!headingPanelOpen) }
+        headingCompass.setOnClickListener {
+            viewModel.useCompass()
+            setHeadingPanelOpen(false)
+        }
+        headingScan.setOnClickListener { startScan() }
+        findViewById<Button>(R.id.scanCancel).setOnClickListener { endScan(finished = false) }
+        scanDone.setOnClickListener { if (viewModel.finishSkyScan()) endScan(finished = true) }
+        cameraController.frameListener = viewModel.skyMapper::onFrame
         hud.setOnClickListener { hudExpanded = !hudExpanded }
         // Debug: long-press the HUD to A/B the raw compass-driven attitude against the fused one.
         hud.setOnLongClickListener {
@@ -261,7 +281,8 @@ class MainActivity : AppCompatActivity() {
                 overlay.invalidate() // restart the overlay's per-frame redraw loop
             }
             Screen.GLOBE -> {
-                stopAligning()
+                if (scanning) endScan(finished = false)
+                setHeadingPanelOpen(false)
                 arLayer.visibility = View.GONE
                 cameraController.stop()
                 viewModel.setFocus(null)
@@ -343,6 +364,8 @@ class MainActivity : AppCompatActivity() {
                         }
                 }
                 launch { viewModel.loading.collect(::renderLoading) }
+                launch { cameraController.fov.collect { viewModel.cameraFovDeg = it?.horizontalDeg } }
+                launch { viewModel.skyMapper.state.collect(::renderReferences) }
                 launch {
                     combine(viewModel.locked, viewModel.lockedOrbits) { locked, orbits -> locked to orbits }
                         .collect { (locked, orbits) -> pushGlobeLocked(locked, orbits) }
@@ -357,9 +380,8 @@ class MainActivity : AppCompatActivity() {
                     var ticks = 0
                     while (true) {
                         hud.text = buildHud()
-                        renderAlignButton()
-                        if (aligning || ticks % BODY_REFRESH_TICKS == 0) refreshBodies()
-                        if (aligning) renderAlignBanner()
+                        renderHeadingButton()
+                        if (headingPanelOpen) renderHeadingPanel()
                         if (++ticks % 10 == 0) {
                             viewModel.attitudeTracker.attitude.value?.let {
                                 Log.d(TAG, "jitter ${it.mode} ${it.jitterDeg} az ${it.boresight.azimuthDeg} el ${it.boresight.elevationDeg}")
@@ -378,6 +400,12 @@ class MainActivity : AppCompatActivity() {
      */
     private fun renderSelection(focus: TrackedSatellite?, locked: List<TrackedSatellite>, aircraft: SkyAircraft?) {
         clearButton.visibility = if (locked.isEmpty()) View.GONE else View.VISIBLE
+        if (scanning) {
+            // The scan panel takes the bottom of the screen; satellites are hidden meanwhile.
+            analyzeButton.visibility = View.GONE
+            infoCard.visibility = View.GONE
+            return
+        }
         // Analyze is offered for a locked satellite that's in the reticle.
         val focusLocked = focus != null && locked.any { it.satellite.noradId == focus.satellite.noradId }
         analyzeButton.visibility = if (focusLocked) View.VISIBLE else View.GONE
@@ -432,106 +460,135 @@ class MainActivity : AppCompatActivity() {
         infoCard.visibility = View.VISIBLE
     }
 
-    // ---- Sun / Moon alignment (design doc §6.2a) ----
+    // ---- Heading source: compass or sky map (design doc §6.2b) ----
 
-    /** The Align button opens or closes the inline panel; there are no dialogs. */
-    private fun toggleAlignPanel() {
-        if (aligning) stopAligning() else startAligning()
+    private fun setHeadingPanelOpen(open: Boolean) {
+        headingPanelOpen = open
+        headingPanel.visibility = if (open) View.VISIBLE else View.GONE
+        if (open) renderHeadingPanel()
     }
 
-    private fun startAligning() {
-        aligning = true
-        overlay.aligning = true
-        alignBanner.visibility = View.VISIBLE
-        renderAlignBanner()
-    }
+    private fun skyMapActive() = viewModel.skyMapper.state.value.phase == SkyMapPhase.ACTIVE ||
+        viewModel.attitudeTracker.attitude.value?.heading?.alignedTo != null
 
-    private fun stopAligning() {
-        aligning = false
-        overlay.aligning = false
-        alignBanner.visibility = View.GONE
-    }
-
-    /** Where the Sun and Moon are now; the overlay marks each whenever it's above the horizon. */
-    private suspend fun refreshBodies() {
-        sun = viewModel.skyBody("Sun")
-        moon = viewModel.skyBody("Moon")
-        overlay.sunMarker = sun?.let(::markerDirection)
-        overlay.moonMarker = moon?.let(::markerDirection)
-    }
-
-    private fun markerDirection(t: AlignTarget) =
-        t.takeIf { it.elevationDeg > 0 }?.let { SkyMath.toEnu(AzEl(it.azimuthDeg, it.elevationDeg)) }
-
-    /**
-     * Current heading source, then live guidance for whichever of the Sun and Moon is nearer the
-     * camera. Its button is enabled only once it's centred in elevation, which comes from gravity
-     * and can be trusted.
-     */
-    private fun renderAlignBanner() {
-        val att = viewModel.attitudeTracker.attitude.value
-        val heading = att?.heading
-        val aligned = heading?.alignedTo != null
-        alignCompassButton.isEnabled = aligned
-        alignCompassButton.alpha = if (aligned) 1f else DISABLED_ALPHA
-        val usable = listOfNotNull(sun, moon).filter { it.elevationDeg >= BODY_MIN_ELEVATION_DEG }
-        val target = att?.let { a ->
-            val boresight = SkyMath.toEnu(a.boresight)
-            usable.maxByOrNull { SkyMath.toEnu(AzEl(it.azimuthDeg, it.elevationDeg)) dot boresight }
-        }
-        alignTarget = target
-        var ready = false
-        alignText.text = buildString {
-            if (aligned) {
-                val mins = heading?.alignedAtMillis?.let { (System.currentTimeMillis() - it) / 60_000 } ?: 0
-                append("Heading: aligned on the ${heading?.alignedTo} $mins min ago")
-                if (heading?.alignmentApproximate == true) append(" (approximate, re-align)")
-            } else {
-                append("Heading: magnetometer")
-                if (heading?.field == FieldQuality.DISTURBED) append(" (disturbed nearby)")
-            }
-            append("\n")
-            when {
-                att == null || (sun == null && moon == null) -> append("Waiting for GPS and orbit data.")
-                target == null ->
-                    append("The Sun and Moon are both below %.0f° right now.".format(BODY_MIN_ELEVATION_DEG))
-                else -> {
-                    val name = target.name
-                    val dAz = wrapDeg(target.azimuthDeg - att.boresight.azimuthDeg)
-                    val dEl = target.elevationDeg - att.boresight.elevationDeg
-                    ready = Math.abs(dEl) <= MAX_CENTERING_ERROR_DEG
-                    append("Center the $name in the circle, then tap Align with $name.")
-                    if (target.kind == TargetKind.SUN) append("\nDon't look at the Sun directly; aim using the screen.")
-                    append("\nOff by az %+.1f°  el %+.1f°".format(dAz, dEl))
-                    if (!ready) append("\nNot centered yet: tilt %s.".format(if (dEl > 0) "up" else "down"))
-                    if (target.elevationDeg > BODY_HIGH_ELEVATION_DEG) append("\nThe $name is high, so the alignment is less precise.")
-                }
-            }
-        }
-        alignBodyButton.text = getString(R.string.align_with, target?.name ?: "Moon")
-        alignBodyButton.isEnabled = ready
-        alignBodyButton.alpha = if (ready) 1f else DISABLED_ALPHA
-    }
-
-    private fun alignOnBody() {
-        val t = alignTarget ?: return
-        val att = viewModel.attitudeTracker.attitude.value ?: return
-        viewModel.attitudeTracker.align(t.name, wrapDeg(t.azimuthDeg - att.boresight.azimuthDeg))
-        stopAligning()
-    }
-
-    private fun useMagnetometer() {
-        viewModel.attitudeTracker.clearAlignment()
-        stopAligning()
-    }
-
-    private fun renderAlignButton() {
+    private fun renderHeadingButton() {
         val heading = viewModel.attitudeTracker.attitude.value?.heading
-        alignButton.text = when {
-            heading?.alignedTo != null -> getString(R.string.align_named, heading.alignedTo)
-            heading?.field == FieldQuality.DISTURBED -> getString(R.string.align_disturbed)
-            else -> getString(R.string.align)
+        headingButton.text = getString(
+            when {
+                scanning -> R.string.heading_scanning
+                skyMapActive() -> R.string.heading_sky_map
+                heading?.field == FieldQuality.DISTURBED -> R.string.heading_compass_off
+                else -> R.string.heading_compass
+            }
+        )
+    }
+
+    private fun renderHeadingPanel() {
+        val heading = viewModel.attitudeTracker.attitude.value?.heading
+        val state = viewModel.skyMapper.state.value
+        val sky = skyMapActive()
+        headingText.text = buildString {
+            when {
+                sky -> {
+                    append("Now: sky map")
+                    if (state.phase == SkyMapPhase.ACTIVE) {
+                        val names = state.references.map { it.name }
+                        if (names.isNotEmpty()) append(", tracking ${names.joinToString(", ")}")
+                        val age = (System.currentTimeMillis() - state.lastFixMillis) / 1000
+                        append(if (state.lastFixMillis > 0) ", last fix ${age}s ago" else "")
+                    } else {
+                        append(", not tracking (rescan to resume)")
+                    }
+                    if (heading?.alignmentApproximate == true) append(". Rescan for full accuracy")
+                }
+                heading?.field == FieldQuality.DISTURBED -> append("Now: compass, disturbed nearby (heading held by the gyro)")
+                else -> append("Now: compass")
+            }
+            append("\n\nCompass: quick, but metal, cars and buildings throw it off.")
+            append("\nSky map: scan the whole sky once. The Sun, Moon, planets or bright stars then fix north, and keep correcting it while they're in view.")
         }
+        headingCompass.isEnabled = sky
+        headingCompass.alpha = if (sky) 1f else DISABLED_ALPHA
+        headingScan.setText(if (sky) R.string.rescan_sky else R.string.scan_sky)
+    }
+
+    /** Opens the scan: fog over the sky, the progress dome and guidance; the camera boosts exposure at night. */
+    private fun startScan() {
+        setHeadingPanelOpen(false)
+        scanning = true
+        viewModel.startSkyScan()
+        viewModel.skyMapper.viewTanHalf = viewTanHalf()
+        overlay.scanCoverage = viewModel.skyMapper.coverage
+        scanPanel.visibility = View.VISIBLE
+        val night = (viewModel.snapshot.value?.sunElevationDeg ?: 0.0) < NIGHT_SUN_ELEVATION_DEG
+        if (night) cameraController.setLowLightBoost(true)
+        renderSelection(viewModel.focus.value, viewModel.locked.value, viewModel.focusedAircraft.value)
+        scanLoop?.cancel()
+        scanLoop = lifecycleScope.launch {
+            while (scanning) {
+                renderScan()
+                delay(SCAN_FRAME_MS)
+            }
+        }
+    }
+
+    private fun endScan(finished: Boolean) {
+        if (!finished) viewModel.cancelSkyScan()
+        scanning = false
+        scanLoop?.cancel()
+        overlay.scanCoverage = null
+        overlay.scanMarks = emptyList()
+        scanPanel.visibility = View.GONE
+        cameraController.setLowLightBoost(false)
+        renderSelection(viewModel.focus.value, viewModel.locked.value, viewModel.focusedAircraft.value)
+        renderReferences(viewModel.skyMapper.state.value)
+    }
+
+    private fun renderScan() {
+        val state = viewModel.skyMapper.state.value
+        overlay.scanMarks = state.landmarks
+        viewModel.attitudeTracker.attitude.value?.gameRotation?.let { g ->
+            // Gyro-frame direction of the camera, to turn the dome with the user.
+            val look = SkyMath.toAzEl(SkyMath.cameraBoresight(g))
+            skyDome.update(viewModel.skyMapper.coverage, state.landmarks, look.azimuthDeg, look.elevationDeg, state.ready)
+        }
+        scanText.text = buildString {
+            append(
+                when {
+                    state.tooFast -> "Slow down a little: the stars smear when the phone moves fast."
+                    state.coveredFraction < SkyMapper.REQUIRED_COVERAGE -> "Sweep slowly across the sky to clear the fog."
+                    state.solution == null && state.daytime -> "Sky covered. Point at the Sun or Moon so it can be found."
+                    state.solution == null -> "Sky covered. Still looking for the Moon, a planet or 3 bright stars."
+                    else -> "Sky map ready. Tap Done."
+                }
+            )
+            append("\n")
+            val s = state.solution
+            when {
+                s != null -> append("Found ${s.names.joinToString(", ")}  ·  ±%.1f°".format(s.rmsDeg))
+                state.daytime -> append("Daytime: uses the Sun or Moon. Don't look at the Sun directly.")
+                else -> append("Night: uses the Moon, planets and bright stars.")
+            }
+        }
+        scanDone.isEnabled = state.ready
+        scanDone.alpha = if (state.ready) 1f else DISABLED_ALPHA
+    }
+
+    /** Sky-map heading in use: mark the reference objects where they are now (true frame). */
+    private fun renderReferences(state: SkyMapState) {
+        overlay.references = state.references.map { t ->
+            val dir = SkyMath.toEnu(AzEl(t.azDeg, t.elDeg))
+            SkyOverlayView.Reference(dir.e, dir.n, dir.u, t.name)
+        }
+    }
+
+    /** The screen's half-extent as tangents of the camera view, for scan coverage. */
+    private fun viewTanHalf(): DoubleArray? {
+        val w = overlay.width.toFloat()
+        val h = overlay.height.toFloat()
+        if (w <= 0f || h <= 0f) return null
+        val f = Projector.focalLengthPx(w, h, cameraController.fov.value?.horizontalDeg ?: DEFAULT_LONG_FOV_DEG)
+        return doubleArrayOf(w / 2.0 / f, h / 2.0 / f)
     }
 
     private fun headingLine(h: HeadingStatus): String {
@@ -545,7 +602,7 @@ class MainActivity : AppCompatActivity() {
         val source = when {
             h.alignedTo != null -> {
                 val mins = h.alignedAtMillis?.let { (System.currentTimeMillis() - it) / 60_000 } ?: 0
-                "aligned on ${h.alignedTo} ${mins}m ago" + if (h.alignmentApproximate) ", re-align" else ""
+                "${h.alignedTo}, set ${mins}m ago" + if (h.alignmentApproximate) ", rescan" else ""
             }
             h.state == HeadingFusion.State.HELD -> "gyro hold (compass ignored)"
             else -> "compass"
@@ -672,8 +729,6 @@ class MainActivity : AppCompatActivity() {
         else -> "UNRELIABLE – calibrate"
     }
 
-    private fun wrapDeg(d: Double) = ((d + 540.0) % 360.0) - 180.0
-
     private fun hasPermission(permission: String) =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
@@ -688,14 +743,11 @@ class MainActivity : AppCompatActivity() {
         const val MAX_ZOOM = 8.0
         const val FEET_PER_METER = 3.28084
         const val KNOTS_PER_MS = 1.943844
-        /** Below this the Sun/Moon is in haze and refraction; above the high mark azimuth gets touchy. */
-        const val BODY_MIN_ELEVATION_DEG = 5.0
-        const val BODY_HIGH_ELEVATION_DEG = 70.0
-        /** The Sun/Moon must be this close in elevation (trusted) before alignment is allowed. */
-        const val MAX_CENTERING_ERROR_DEG = 3.0
-        /** Sun/Moon position refresh outside alignment, in HUD ticks (2 s). */
-        const val BODY_REFRESH_TICKS = 10
         const val DISABLED_ALPHA = 0.4f
+        /** Scan screen refresh (dome rotation, guidance text). */
+        const val SCAN_FRAME_MS = 33L
+        /** Darker than this, the scan boosts camera exposure so faint stars register. */
+        const val NIGHT_SUN_ELEVATION_DEG = -6.0
         /** Used until the camera's real FOV is known. */
         const val DEFAULT_LONG_FOV_DEG = 70.0
     }

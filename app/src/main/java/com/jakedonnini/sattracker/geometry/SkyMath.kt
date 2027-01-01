@@ -25,6 +25,13 @@ data class AzEl(val azimuthDeg: Double, val elevationDeg: Double)
 object SkyMath {
 
     /** World direction of the back camera's optical axis (device −Z): −(third column of R). */
+    /** Angle between two rotations (row-major 3x3), degrees: acos((trace(AᵀB) − 1) / 2). */
+    fun angleBetweenDeg(a: FloatArray, b: FloatArray): Double {
+        var trace = 0.0
+        for (i in 0 until 9) trace += a[i].toDouble() * b[i]
+        return Math.toDegrees(kotlin.math.acos(((trace - 1) / 2).coerceIn(-1.0, 1.0)))
+    }
+
     fun cameraBoresight(r: FloatArray): Enu {
         require(r.size == 9) { "expected a 3x3 rotation matrix" }
         return Enu(-r[2].toDouble(), -r[5].toDouble(), -r[8].toDouble())

@@ -17,10 +17,13 @@
     <string name="layer_horizon">Horizon wall</string>
     <string name="layer_in_view">Satellites in view</string>
     <string name="layer_out_of_view">Satellites out of view</string>
-    <string name="align">Align</string>
-    <string name="align_disturbed">Align (compass off)</string>
-    <string name="align_named">Aligned: %1$s</string>
-    <string name="align_moon">Align with Moon</string>
-    <string name="align_with">Align with %1$s</string>
-    <string name="align_compass">Use magnetometer</string>
+    <string name="heading_compass">Heading: compass</string>
+    <string name="heading_compass_off">Heading: compass (off)</string>
+    <string name="heading_sky_map">Heading: sky map</string>
+    <string name="heading_scanning">Scanning sky</string>
+    <string name="use_compass">Use compass</string>
+    <string name="scan_sky">Scan sky</string>
+    <string name="rescan_sky">Rescan sky</string>
+    <string name="cancel">Cancel</string>
+    <string name="done">Done</string>
 </resources>

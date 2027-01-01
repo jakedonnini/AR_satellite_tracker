@@ -208,18 +208,67 @@ The last one is the decisive interference test: the Earth's field is fixed for a
   - **Aligned:** the compass is ignored entirely.
   - **App resumed (sensors re-registered):** the gyro frame may or may not have been reset. If the compass now agrees with the held offset within 20°, the frame is taken as kept, and the held or aligned heading stays. Before this, a single compass reading re-seeded the heading in a disturbed field, which pushed the planes off screen after the app was reopened (field test 2026-10-18). A bigger jump means the frame was reset. The heading is then re-seeded from the compass, any alignment is re-applied relative to it, and the alignment is marked approximate. A clean, unaligned compass always re-seeds.
   - **Change from step 3:** the alignment does not decay back to the compass. It stays until the user clears it, because the gyro held yaw within 0.04° over four minutes in the measured test.
-- `orbit/SkyTargets.kt` lists Align targets between 10° and 75° elevation:
+- `orbit/SkyTargets.kt` gives the known sky:
   - Moon, Sun and planets come from Orekit DE-440.
   - The 41 stars brighter than V 1.9 plus Polaris use SIMBAD J2000 positions, run through Orekit's frames so precession is included.
-  - Above 75° the azimuth is too sensitive to pointing error to be useful.
-  - The UI uses only the Sun and Moon (after field testing, a short list of stars and planets was more confusing than useful). The Sun was added for daytime use. The other targets stay in `SkyTargets` for automatic alignment (D).
-- The AR screen has an **Align** button. It reads "Align (compass off)" while the field is disturbed and "Aligned: Sun/Moon" once aligned. It opens an inline panel with no dialogs, toasts or confirmations:
-  - **Text:** the current heading source, then live guidance and the az/el error to whichever of the Sun and Moon is nearer the camera. For the Sun it adds a reminder to aim using the screen, not by looking at it.
-  - **Two buttons:** "Align with Sun" or "Align with Moon" (whichever is nearer) applies Δaz = body − boresight. "Use magnetometer" clears the alignment.
-  - **Guard instead of a confirmation popup:** the align button is enabled only when the body is at least 5° up and centred within 3° in elevation. Elevation comes from gravity and can be trusted.
-  - Tapping Align again, or either button, closes the panel.
-- **Sun and Moon markers:** a blue diamond sits where the current heading puts each, whenever it's above the horizon. The gap to the real Sun or Moon in the camera shows the heading error. They're dim and unlabelled in normal use. While aligning they're bright, labelled, and an edge arrow points to them when off screen.
-- **HUD:** a HEADING line shows the source (compass, gyro hold, or aligned on the Sun/Moon), the field verdict and its deviation from the model.
+- The manual Align button (Moon, then Sun) was replaced by the sky map (§6.2b, steps D/E in spirit). A single centred object was quick but depended on the user centring it, and gave one correction with no ongoing check.
+- **HUD:** a HEADING line shows the source (compass, gyro hold, or sky map), the field verdict and its deviation from the model.
+
+### 6.2b Sky-map heading (2026-10-18)
+
+Two heading sources, chosen from the **Heading** button in the AR view: the **compass** (above) or the **sky map**. The sky map works like a small SLAM map. The user scans the whole sky once, and bright, precisely known objects found in the camera frames then fix where north is in the gyro's frame. While they stay in view they keep correcting it.
+
+**Why it can work:**
+- The gyro (game rotation vector) gives exact tilt and a yaw that holds within 0.04° over minutes, but its north is arbitrary.
+- Elevation therefore comes from gravity and is already right. A sighting at gyro azimuth *a* and elevation *e* can only be an object at elevation *e*, and pairing them proposes one yaw.
+- Many sightings agreeing on one yaw identify the objects and fix north. The whole problem has one unknown.
+
+**Pipeline** (`skymap/`, run on the camera analysis thread):
+1. **`BrightSourceDetector`.** It max-pools the full-resolution Y plane into 8 px cells and thresholds at median + 6 robust σ of the sky, so it adapts from night to day.
+   - Each local maximum grows into a component at half height, and its centroid is refined at full resolution.
+   - Components of 6 or more cells are discs (Sun, Moon); smaller ones are points (stars, planets).
+   - A disc is centred on its bright core only (within 25 levels of its peak), because halo and flare are lopsided.
+   - Point detections inside a disc's glare (4 of its radii, at least ~3°) or near its lens ghost (its mirror image through the frame centre) are dropped. In the first night test the Moon showed up as itself plus three "stars" beside it.
+2. **`CameraRays`.** It maps a buffer pixel to an upright pixel, then to a device ray, then to the gyro frame. This is the inverse of `Projector` (tested both ways). Frames taken while turning faster than 15°/s are skipped, because stars smear.
+   - Each frame uses the gyro attitude **at its capture time**. `RotationHistory` keeps ~1.3 s of game-rotation quaternions at the sensor's fastest rate (~200 Hz) and interpolates at the frame's timestamp, which is on the elapsed-realtime clock like sensor events. Frames reach the app tens of milliseconds after capture, so with the latest attitude, a sighting made while turning landed in the wrong place.
+3. **`SkyMap`.** Sightings merge into landmarks (0.6° for points, 1.5° for discs), and only landmarks seen at least 3 times count (2 for discs).
+   - Moving lights (aircraft, satellites) never stay in one place long enough to count.
+   - A landmark spans at most 60 s, because sky objects drift about 0.25°/min. The solver matches each landmark against the catalog at its own time (cached in 10 s buckets).
+4. **`HeadingSolver`.** Every same-kind pairing within 1.5° of elevation proposes a yaw, and each proposal is scored by how many landmarks then fall within 0.8° of a catalog object. Weights are Sun/Moon 5, planets 2, stars 1.
+   - The best proposal is refined by a weighted circular mean.
+   - It's accepted only with the Sun or Moon, or with at least 3 point matches spread over 30° of azimuth or more.
+5. **Catalog.** By day (Sun above −4°) the catalog is only the Sun and the Moon. In twilight and at night it also includes the planets and bright stars.
+6. **`SkyMapper`.**
+   - **Scanning:** about 6 frames/s; the screen area the user has seen marks coverage cells.
+   - **Done:** the solution is applied through `HeadingFusion.align` (Δ = yaw + offset − declination, tested end to end).
+   - **Active (tracking):** 4 frames/s. `HeadingSolver.track` takes each detection near where a known object should appear with the current north as that object: within 3° for the Sun or Moon, 1.5° for stars. The azimuth error then moves north 40% of the way per frame (25% for stars), so drift is caught within about a second and centroid noise is filtered.
+     - The Sun or Moon alone is enough. Stars need two that agree within 0.7°, so a single stray light can't move north.
+     - This replaced re-solving every 5 s from up to 2 minutes of landmarks. That approach averaged positions from before the gyro drifted, so the fix fell behind after moving or over time (night test, 2026-10-18).
+
+**Scan UI** (no dialogs):
+- **Fog:** the sky above 10° is about 170 roughly equal-area cells (10° bands, 36·cos(el) cells per band). Every unscanned cell is drawn over the camera as fog with a faint tile edge. It fades out as the screen sweeps over it, so the user "wipes the sky clear".
+- **Hidden during the scan:** satellites and aircraft.
+- **Arrow:** when no fog is on screen, an edge arrow points to the nearest unscanned sky.
+- **Landmarks:** white rings; identified ones are amber with their names.
+- **Dome** (`ui/SkyDomeView`): the sky from below, turned so the camera's direction is at the top. Cells fill as they're scanned, a ring shows the percentage, landmark dots appear, and a marker shows where the camera points.
+- **Guidance text:** "sweep slowly", "slow down", "point at the Sun or Moon", "still looking for 3 bright stars", or "ready". It also lists what was found and the fit (±°). The daytime text includes the Sun warning.
+- **Done** is enabled once 90% of the sky is scanned and the heading is solved. Cancel keeps the previous heading.
+- **Night boost:** at night the scan sets maximum exposure compensation so faint stars register, and restores it afterwards.
+
+**Mapped mode:**
+- Each object currently tying down north (used in the last minute) gets small corner brackets and a faint name at **where it is now** (`SkyOverlayView.references`). The first version drew them where they were seen during the scan, so the Moon's brackets crept away from the Moon at its ~0.25°/min.
+- The Heading panel shows what's being tracked and how long ago the last fix was.
+- "Use compass" returns to the compass.
+
+**Overlay in step with the camera:**
+- The preview shows the world as it was when the frame was captured, a few tens of milliseconds ago. The overlay had been drawn with the newest attitude, so while turning it ran out of step with the image.
+- `CameraController` now measures the capture-to-app delay from frame timestamps (when the camera uses the elapsed-realtime clock, as the Pixel does). The overlay draws the attitude from that long ago (`AttitudeTracker.attitudeAt`), so overlay and image move together.
+- The game rotation sensor now runs at its fastest rate.
+
+**Limits and next steps:**
+- In daytime only the Sun (and the Moon, if up) can be references.
+- Whether the preview stream shows enough stars at night (with the exposure boost) must be checked in the field. If it doesn't, the next step is Camera2 manual exposure during the scan (option E).
+- Exposure time isn't accounted for: a frame's timestamp is the start of exposure, so a long night exposure while turning still smears and biases slightly. The 15°/s gate keeps this small.
 
 ### 6.3 Projection to screen
 For each satellite ENU vector `s` (rotated into the magnetic world frame), convert to device coordinates: `d = Rᵀ s`.
